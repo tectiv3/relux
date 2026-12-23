@@ -56,6 +56,7 @@ final class PanelActionsTests: XCTestCase {
             previousAppName: "Terminal",
             isRichText: false,
             isPinned: false,
+            hasLabel: false,
             activeFilter: nil,
             filters: filters
         )
@@ -69,7 +70,7 @@ final class PanelActionsTests: XCTestCase {
             "Show Rich Text Only",
             "Show Colors Only",
         ])
-        XCTAssertEqual(actions.map(\.shortcut), ["⏎", "⌘⏎", "⌫", nil, nil, nil, nil, nil])
+        XCTAssertEqual(actions.map(\.shortcut), ["⏎", "⌘⏎", "⌦", "⌘P", nil, nil, nil, nil])
         XCTAssertEqual(kinds(actions).suffix(4), [
             .filter("text"), .filter("image"), .filter("richText"), .filter("color"),
         ])
@@ -80,6 +81,7 @@ final class PanelActionsTests: XCTestCase {
             previousAppName: "Notes",
             isRichText: true,
             isPinned: true,
+            hasLabel: false,
             activeFilter: nil,
             filters: filters
         )
@@ -90,11 +92,30 @@ final class PanelActionsTests: XCTestCase {
         XCTAssertEqual(actions[4].kind, .unpin)
     }
 
+    /// A label survives an unpin, so a labelled entry stays editable without its pin.
+    func testClipboardMenuOffersTheLabelForPinnedOrLabelledEntries() {
+        func labelRow(isPinned: Bool, hasLabel: Bool) -> String? {
+            PanelActions.clipboard(
+                previousAppName: "Notes",
+                isRichText: false,
+                isPinned: isPinned,
+                hasLabel: hasLabel,
+                activeFilter: nil,
+                filters: filters
+            ).first { $0.kind == .editLabel }?.label
+        }
+        XCTAssertNil(labelRow(isPinned: false, hasLabel: false))
+        XCTAssertEqual(labelRow(isPinned: true, hasLabel: false), "Add Label…")
+        XCTAssertEqual(labelRow(isPinned: true, hasLabel: true), "Edit Label…")
+        XCTAssertEqual(labelRow(isPinned: false, hasLabel: true), "Edit Label…")
+    }
+
     func testClipboardMenuMarksTheActiveFilterAsClear() {
         let actions = PanelActions.clipboard(
             previousAppName: "Terminal",
             isRichText: false,
             isPinned: false,
+            hasLabel: false,
             activeFilter: "image",
             filters: filters
         )
@@ -178,6 +199,7 @@ final class PanelActionsTests: XCTestCase {
                 previousAppName: "Terminal",
                 isRichText: true,
                 isPinned: false,
+                hasLabel: false,
                 activeFilter: "image",
                 filters: filters
             ),
@@ -200,8 +222,8 @@ final class PanelActionsTests: XCTestCase {
                     icon: "textformat",
                     shortcut: "⌘⇧⏎"
                 ),
-                ActionDescriptor(kind: .delete, label: "Delete", icon: "trash", shortcut: "⌫"),
-                ActionDescriptor(kind: .pin, label: "Pin", icon: "pin", shortcut: nil),
+                ActionDescriptor(kind: .delete, label: "Delete", icon: "trash", shortcut: "⌦"),
+                ActionDescriptor(kind: .pin, label: "Pin", icon: "pin", shortcut: "⌘P"),
                 ActionDescriptor(kind: .filter("text"), label: "Show Text Only", icon: "doc.plaintext", shortcut: nil),
                 ActionDescriptor(kind: .filter("image"), label: "Clear Filter", icon: "photo", shortcut: nil),
                 ActionDescriptor(

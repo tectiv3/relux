@@ -15,7 +15,8 @@ final class FloatingPanel: NSPanel {
 
         isFloatingPanel = true
         level = .statusBar
-        isMovableByWindowBackground = true
+        // Dragging is opt-in per area, see `panelDragRegion()`.
+        isMovableByWindowBackground = false
         hidesOnDeactivate = false
         isOpaque = false
         backgroundColor = .clear

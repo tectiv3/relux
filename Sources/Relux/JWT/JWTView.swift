@@ -66,8 +66,9 @@ struct JWTView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: 6)
             topBar
+                .padding(.top, 6)
+                .panelDragRegion()
             Divider()
 
             if inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -86,6 +87,8 @@ struct JWTView: View {
             Spacer(minLength: 0)
             Divider()
             bottomBar
+                .allowsHitTesting(false)
+                .panelDragRegion()
         }
         .frame(width: 750)
         .frame(maxHeight: .infinity)

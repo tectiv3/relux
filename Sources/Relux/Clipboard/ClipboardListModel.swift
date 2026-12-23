@@ -59,6 +59,15 @@ enum ClipboardEmptyState: Equatable {
     }
 }
 
+/// Identity of a row in the clipboard list.
+///
+/// Includes the section: pinning moves an entry between sections, and a lazy stack that sees the
+/// same id in a new place keeps drawing the old row (stale icon, title and highlight).
+struct ClipboardRowID: Hashable {
+    let section: ClipboardSection.SectionID
+    let entry: ClipboardEntry.ID
+}
+
 /// One heading and its rows in the clipboard panel.
 ///
 /// The id is the calendar day, never the label the heading renders. A label is display data:
@@ -72,12 +81,9 @@ struct ClipboardSection: Identifiable {
 
     /// A row plus its position in `filteredEntries`, which is the unit the selection uses.
     struct Row: Identifiable {
+        let id: ClipboardRowID
         let index: Int
         let entry: ClipboardEntry
-
-        var id: ClipboardEntry.ID {
-            entry.id
-        }
     }
 
     let id: SectionID
@@ -93,6 +99,7 @@ enum ClipboardFilter {
         raw.trimmingCharacters(in: .whitespaces).lowercased()
     }
 
+    /// Keeps the incoming (store) order, which is the order the panel draws.
     static func apply(
         _ entries: [ClipboardEntry],
         query rawQuery: String,
@@ -104,20 +111,19 @@ enum ClipboardFilter {
         }
 
         let query = normalized(rawQuery)
-        guard !query.isEmpty else {
-            // Recency ordering only kicks in once the user narrows the list; an unfiltered
-            // list keeps the store's pinned-first order.
-            return type == nil ? result : byRecency(result)
-        }
+        guard !query.isEmpty else { return result }
 
         let maxSpan = query.count * 2
-        return byRecency(result.filter { entry in
+        return result.filter { entry in
             let text = entry.textContent ?? ""
             let firstLine = String(text.split(separator: "\n", maxSplits: 1).first ?? "")
+            let label = (entry.label ?? "").lowercased()
             return text.lowercased().contains(query)
+                || label.contains(query)
+                || FuzzyMatch.matches(query, in: label, maxSpan: maxSpan)
                 || FuzzyMatch.matches(query, in: firstLine.lowercased(), maxSpan: maxSpan)
                 || FuzzyMatch.matches(query, in: (entry.sourceName ?? "").lowercased(), maxSpan: maxSpan)
-        })
+        }
     }
 
     /// Highlight positions for a rendered title; `nil` when the query is empty or does not match.
@@ -126,18 +132,22 @@ enum ClipboardFilter {
         guard !query.isEmpty else { return nil }
         return FuzzyMatch.matchedIndices(of: query, in: title.lowercased(), maxSpan: query.count * 2)
     }
+}
 
-    private static func byRecency(_ entries: [ClipboardEntry]) -> [ClipboardEntry] {
-        entries.sorted { $0.updatedAt > $1.updatedAt }
-    }
+/// The stored rich flavour of an entry. The content type travels with the bytes because the
+/// pasteboard needs to know whether they are RTF or HTML.
+struct ClipboardRichText: Equatable {
+    let data: Data
+    let contentType: String
 }
 
 /// Pasteboard side effects of the list. Injected so the model carries no AppKit and stays
 /// testable in the host-free bundle.
 struct ClipboardBoard {
-    var pasteText: (_ text: String, _ richText: Data?) -> Void
+    var pasteText: (_ text: String, _ richText: ClipboardRichText?) -> Void
     var pasteImage: (_ imageURL: URL) -> Void
-    var copyText: (_ text: String, _ richText: Data?) -> Void
+    var copyText: (_ text: String, _ richText: ClipboardRichText?) -> Void
+    var copyImage: (_ imageURL: URL) -> Void
     var dismissPanel: () -> Void
 
     /// No-op board for previews, tests and the storeless model. Computed because the closure
@@ -147,6 +157,7 @@ struct ClipboardBoard {
             pasteText: { _, _ in },
             pasteImage: { _ in },
             copyText: { _, _ in },
+            copyImage: { _ in },
             dismissPanel: {}
         )
     }
@@ -179,7 +190,12 @@ final class ClipboardListModel {
     private(set) var entries: [ClipboardEntry] = []
     /// `entries` narrowed by `searchText` and `typeFilter`, in the order the list shows.
     private(set) var filteredEntries: [ClipboardEntry] = []
-    private(set) var selectedIndex = 0
+    private(set) var selectedIndex = 0 {
+        didSet { pendingDeleteID = nil }
+    }
+
+    /// Pinned entry waiting for a second delete. Any selection change withdraws it.
+    private(set) var pendingDeleteID: ClipboardEntry.ID?
     private(set) var typeFilter: ClipboardTypeFilter?
     private(set) var selectionOrigin: SelectionOrigin = .immediate
 
@@ -214,34 +230,28 @@ final class ClipboardListModel {
         return filteredEntries[selectedIndex]
     }
 
-    /// The list groups by date only while it is unfiltered, so the view needs this too.
-    var isFiltering: Bool {
-        typeFilter != nil || !ClipboardFilter.normalized(searchText).isEmpty
-    }
-
     /// The headings the list renders. Grouping is order-dependent derivation over the whole
     /// result set, so it lives here and not in `body`.
     var sections: [ClipboardSection] {
-        Self.sections(for: filteredEntries, isFiltering: isFiltering)
+        Self.sections(for: filteredEntries)
     }
 
     /// Groups by calendar day whatever order the rows arrive in: one heading per day, newest day
-    /// first, each day's rows in their incoming order. Pinned rows get a heading of their own only
-    /// while the list is unfiltered, which is also when the panel shows date headings at all.
+    /// first, each day's rows in their incoming order. Pinned rows always come first under their own
+    /// heading, filtered or not: rows arrive pinned-first, and the selection is an index into that
+    /// order, so filing a pin under its date would make the selection jump around the list.
     nonisolated static func sections(
         for entries: [ClipboardEntry],
-        isFiltering: Bool,
         calendar: Calendar = .current
     ) -> [ClipboardSection] {
         var pinnedRows: [ClipboardSection.Row] = []
         var rowsByDay: [Date: [ClipboardSection.Row]] = [:]
         for (index, entry) in entries.enumerated() {
-            if !isFiltering, entry.isPinned {
-                pinnedRows.append(ClipboardSection.Row(index: index, entry: entry))
-                continue
+            let row = ClipboardSection.Row(id: rowID(for: entry, calendar: calendar), index: index, entry: entry)
+            switch row.id.section {
+            case .pinned: pinnedRows.append(row)
+            case let .day(day): rowsByDay[day, default: []].append(row)
             }
-            let day = calendar.startOfDay(for: entry.updatedAt)
-            rowsByDay[day, default: []].append(ClipboardSection.Row(index: index, entry: entry))
         }
 
         var sections: [ClipboardSection] = []
@@ -261,6 +271,21 @@ final class ClipboardListModel {
             )
         }
         return sections
+    }
+
+    private nonisolated static func rowID(
+        for entry: ClipboardEntry,
+        calendar: Calendar = .current
+    ) -> ClipboardRowID {
+        ClipboardRowID(
+            section: entry.isPinned ? .pinned : .day(calendar.startOfDay(for: entry.updatedAt)),
+            entry: entry.id
+        )
+    }
+
+    /// The selected entry's row, which is what the list scrolls to.
+    var selectedRowID: ClipboardRowID? {
+        selectedEntry.map { Self.rowID(for: $0) }
     }
 
     private nonisolated static func label(for day: Date, calendar: Calendar, formatter: DateFormatter) -> String {
@@ -355,18 +380,24 @@ final class ClipboardListModel {
         if entry.contentType == ContentType.image, let url = imageURL(for: entry) {
             board.pasteImage(url)
         } else if let text = entry.textContent {
-            let richText = formatted ? store?.fetchRawData(id: entry.id) : nil
-            board.pasteText(text, richText)
+            board.pasteText(text, formatted ? richText(for: entry) : nil)
         }
     }
 
     /// Copy never pastes, so it dismisses the panel itself rather than through `PasteService`.
     func copy(_ entry: ClipboardEntry) {
         store?.bumpTimestamp(id: entry.id)
-        if let text = entry.textContent {
-            board.copyText(text, store?.fetchRawData(id: entry.id))
+        if entry.contentType == ContentType.image, let url = imageURL(for: entry) {
+            board.copyImage(url)
+        } else if let text = entry.textContent {
+            board.copyText(text, richText(for: entry))
         }
         board.dismissPanel()
+    }
+
+    private func richText(for entry: ClipboardEntry) -> ClipboardRichText? {
+        guard let data = store?.fetchRawData(id: entry.id) else { return nil }
+        return ClipboardRichText(data: data, contentType: entry.contentType)
     }
 
     func togglePin(_ entry: ClipboardEntry) {
@@ -382,6 +413,26 @@ final class ClipboardListModel {
         } else {
             selectedIndex = min(selectedIndex, max(0, filteredEntries.count - 1))
         }
+    }
+
+    /// Blank text removes the label.
+    func setLabel(_ label: String, for id: ClipboardEntry.ID) {
+        store?.setLabel(id: id, label: label)
+        refreshEntries()
+    }
+
+    /// Deletes an unpinned entry at once. A pinned one was kept on purpose and there is no undo, so
+    /// it takes a second request while it is still selected.
+    func requestDelete(_ entry: ClipboardEntry) {
+        guard entry.isPinned, pendingDeleteID != entry.id else {
+            delete(entry)
+            return
+        }
+        pendingDeleteID = entry.id
+    }
+
+    func cancelPendingDelete() {
+        pendingDeleteID = nil
     }
 
     func delete(_ entry: ClipboardEntry) {

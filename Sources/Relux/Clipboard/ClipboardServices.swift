@@ -32,13 +32,16 @@ extension ClipboardBoard {
     static func live(monitor: ClipboardMonitor?) -> ClipboardBoard {
         ClipboardBoard(
             pasteText: { text, richText in
-                PasteService.pasteText(text, asRichText: richText, monitor: monitor)
+                PasteService.pasteText(text, richText: richText, monitor: monitor)
             },
             pasteImage: { url in
                 PasteService.pasteImage(at: url, monitor: monitor)
             },
             copyText: { text, richText in
-                PasteService.copyToClipboard(text, asRichText: richText, monitor: monitor)
+                PasteService.copyToClipboard(text, richText: richText, monitor: monitor)
+            },
+            copyImage: { url in
+                PasteService.copyImageToClipboard(at: url, monitor: monitor)
             },
             dismissPanel: {
                 NSApp.keyWindow?.close()

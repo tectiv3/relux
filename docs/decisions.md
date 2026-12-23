@@ -94,7 +94,7 @@ Only architectural/behavioral decisions with downstream implications. Not bug fi
 - Hotkey: Opt+Cmd+V (configurable via KeyboardShortcuts)
 - Disabled apps list stored in UserDefaults, defaults include Keychain Access and Passwords
 - Retention-based cleanup runs once on app launch (configurable: 1/3/6 months); an entry expires when `MAX(COALESCE(created_at, 0), COALESCE(updated_at, 0))` is older than the cutoff, so a re-copied entry survives (its `updated_at` moves, its `created_at` does not), and pinned entries are never expired
-- Search runs in SQLite, not over the loaded page: `clipboard_fts` is an external-content FTS5 index over `clipboard_history.text_content` **and** `source_name`, tokenized with `trigram remove_diacritics 1` (schema version 3, kept in sync by the insert/delete/update triggers; the update trigger is narrowed to `UPDATE OF text_content, source_name`). A non-empty query is quoted term-by-term and AND-joined into a column-filtered phrase (`ClipboardFTSQuery`), so no FTS operator is reachable from user input and every phrase is a literal substring match — mid-word, punctuation included, and any window of a CJK run. A term shorter than 3 characters cannot be matched by a trigram index, and one such term makes the whole query fall back to the in-memory page filter (as does a database whose index is missing, e.g. a SQLite older than 3.34); a non-empty query that returns no rows is otherwise an answer, not a fallback. Images are stored without text, so a text query under the Images filter legitimately matches nothing and the panel says exactly that. An empty query still shows the 500-row page in its original order. Results are **chronological, not relevance-ranked**: `MATCH` only filters, and the rows come back pinned first, then `updated_at DESC` with `id DESC` breaking ties. The panel is a copy history grouped under date headings, so a `bm25` order interleaved the days and split one day across several non-adjacent headings — see the 2026-10-31 entry below.
+- Search runs in SQLite, not over the loaded page: `clipboard_fts` is an external-content FTS5 index over `clipboard_history.text_content`, `source_name` **and** `label`, tokenized with `trigram remove_diacritics 1` (schema version 4, kept in sync by the insert/delete/update triggers; the update trigger is narrowed to `UPDATE OF` the indexed columns). A non-empty query is quoted term-by-term and AND-joined into a column-filtered phrase (`ClipboardFTSQuery`), so no FTS operator is reachable from user input and every phrase is a literal substring match — mid-word, punctuation included, and any window of a CJK run. A term shorter than 3 characters cannot be matched by a trigram index, and one such term makes the whole query fall back to the in-memory page filter (as does a database whose index is missing, e.g. a SQLite older than 3.34); a non-empty query that returns no rows is otherwise an answer, not a fallback. Images are stored without text, so a text query under the Images filter legitimately matches nothing and the panel says exactly that. An empty query still shows the 500-row page in its original order. Results are **chronological, not relevance-ranked**: `MATCH` only filters, and the rows come back pinned first (in pin order), then `updated_at DESC` with `id DESC` breaking ties. The panel is a copy history grouped under date headings, so a `bm25` order interleaved the days and split one day across several non-adjacent headings — see the 2026-10-31 entry below.
 
 ## 2026-03-06: Remove MLX Dependencies
 
@@ -188,10 +188,25 @@ Only architectural/behavioral decisions with downstream implications. Not bug fi
 
 - Vendored Space-switching code lives in `Sources/Relux/SpaceSwitch/SpaceSwitch.m|.h` (originally `Sources/ISS/ISS.c|.h` from github.com/jurplel/InstantSpaceSwitcher, MIT)
 - Swift mixed-language support via `Relux-Bridging-Header.h` and `SWIFT_OBJC_BRIDGING_HEADER` setting in project.yml
-- `ReluxSwitchSpace(int delta)` requests the switch; the current implementation drives SkyLight's WMBridge sequence instead of synthetic dock-swipe events
-- Uses private SkyLight symbols (`CGSMainConnectionID`, `CGSCopyManagedDisplaySpaces`, `SLSBridgedShowSpacesOperation`/`HideSpaces`/`ManagedDisplaySetCurrentSpaceOperation`) resolved with `dlsym` for bounds checking
+- `ReluxSwitchSpace(int delta)` posts a synthetic Dock swipe (see *macOS 27.3* below); private CGS symbols (`CGSMainConnectionID`, `CGSCopyManagedDisplaySpaces`) are resolved with `dlsym` for bounds checking only
 - 4-finger horizontal swipes added to `GestureEngine` alongside existing 3-finger tracking, with separate state machines
 - Default bindings: 4-finger swipe left → `switchSpaceLeft`, right → `switchSpaceRight` (via `SystemAction` enum)
+
+### macOS 27.3 (2026-12-24)
+
+**Context**: 27.3's WindowManager rejects Space show/hide/switch requests from third-party apps, so the SkyLight `SLSBridged*` route used since macOS 27.0 changes the reported Space but not the screen. `invokeFallback` does not get around it.
+
+**Decision**: go back to synthetic Dock swipes, carrying the IOHID payload (CGEvent field 4205) and companion gesture event macOS 27 needs.
+- The Dock ignores synthetic swipes while the trackpad's "Swipe between Spaces" is off. Relux **never changes that setting**; `ReluxGetSpaceSwitchReadiness()` reads it and a toast says what to turn on. An earlier attempt enabled it silently through `MTTGestureBackEnd`, which was rejected.
+- With the setting on, the system's animated swipe would run as well, so a session event tap swallows physical horizontal Dock swipes. It is active only while gestures are enabled and a swipe is bound to switching Spaces. The final event is passed on with its motion zeroed so the Dock can close its gesture state.
+- The tap tells our own events apart by source pid (hardware events have pid 0; on 27.3.1 posted ones carry ours). Counting posted events, as InstantSpaceSwitcher does, leaked physical events to the Dock: they interleave with ours as the fingers lift.
+- `TouchBridge.c` keeps returning 0 from the touch callback. Consuming frames there is not used to suppress the native swipe.
+- 27.3 can limit Accessibility to selected apps, and `AXIsProcessTrusted` is true even then. Session-wide swipes need access to all apps, so that is what is checked.
+- `ReluxSwitchSpace` returns once the swipe is posted. It must not wait for the switch: the event tap runs on the main run loop and the swipe passes through it. The target Space is remembered for 1 s so rapid swipes do not overshoot the last Space.
+
+**Trade-off**: the native animated swipe is back whenever Relux is not running.
+
+**References**: gechr/WhichSpace (payload), jurplel/InstantSpaceSwitcher (companion event, swallowing the native swipe).
 
 ## Calculator Integer Division Crash
 
@@ -317,3 +332,16 @@ Only architectural/behavioral decisions with downstream implications. Not bug fi
 - **Selection survives a list replacement by entry id** (`recomputeFilteredEntries` re-anchors on the previously selected id, then clamps), and `refreshEntries()` re-reads the store without resetting the query or the selection. A new copy landing above the selected row moves the index with the entry instead of leaving it on a different row.
 
 **Verification**: `build-for-testing` plus `xcrun xctest` on the built `ReluxTests.xctest` — see the task report for counts and timings. New coverage: a deliberately interleaved day sequence produces distinct section ids, strictly descending days and the same row count; pinned rows form a distinct heading only while unfiltered; a query change selects the first row of the new result set; a new top entry and a deleted selected row both leave the selection on a row that exists. The rendered list itself is **not verified**: screen capture is denied on this machine, so a rebuild and a query in the real panel is what would confirm the blank band and the second fill are gone. No code path paints two rows as selected or hovered was found; the only selected fill is `isSelected` in `ClipboardHistoryView.entryRow`, and there is no hover state in the list.
+
+## 2026-12-24: Clipboard labels (schema 4), explicit drag areas, pinned-first everywhere
+
+**Context**: Pinned entries were told apart only by their first line (a pinned JSON snippet reads `{`). Selecting preview text moved the window, because `isMovableByWindowBackground` made every point that no control claimed a drag handle, including the preview's margins. A query listed a matching pin under its old date while the selection index treated it as row 0, so the list opened scrolled to the bottom and the arrow keys jumped.
+
+**Decision**:
+
+- **`clipboard_history.label`** (nullable `TEXT`) is added by schema version 4, which also rebuilds the FTS index with `label` as a third column, because FTS5 fixes its columns at creation. The label replaces the title in the list; the content stays in the preview. Pinning opens the label field, and dismissing it leaves an unlabelled pin. A label survives an unpin, so an accidental ⌘P does not lose it. As with any schema bump, an older build refuses a version 4 database.
+- **The panel moves only by its top and bottom bars** (`panelDragRegion()`), in all four modes. SwiftUI's `WindowDragGesture` had no effect in this panel, so the handle is an `NSView` that calls `performDrag(with:)`. Hint-only bars also need `allowsHitTesting(false)`: SwiftUI rows swallow clicks even where they are empty.
+- **Pinned rows are always the first section, filtered or not.** This supersedes the "pins interleave by date while filtering" choice in `docs/plans/2026-08-28-clipboard-pin-entries.md`. The selection is an index into the store's order, so the drawn order has to be the same one.
+- **Row identity is section + entry** (`ClipboardRowID`). With the entry id alone, a row that moved to Pinned kept its old rendering: no pin icon, old title, still highlighted. That is a reproducible way to get the second selected row the 2026-10-31 entry could not explain.
+- **Deleting a pinned entry takes two requests**, withdrawn by any selection change. There is no undo, and pins are the entries kept on purpose.
+- **Rich text carries its content type to the pasteboard** (`ClipboardRichText`). HTML bytes used to be published as RTF.

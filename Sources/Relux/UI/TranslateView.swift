@@ -62,8 +62,9 @@ struct TranslateView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: 6)
             topBar
+                .padding(.top, 6)
+                .panelDragRegion()
             Divider()
 
             if entries.isEmpty, !isTranslating, service?.failureMessage == nil {
@@ -82,6 +83,8 @@ struct TranslateView: View {
             Spacer(minLength: 0)
             Divider()
             bottomBar
+                .allowsHitTesting(false)
+                .panelDragRegion()
         }
         .frame(width: 750)
         .frame(maxHeight: .infinity)

@@ -21,13 +21,14 @@ import Foundation
 ///
 /// The column filter is part of the expression so user text can never be read as a column name or
 /// an operator. `source_name` is searched alongside the body because text-less rows (images) and
-/// the app a clip came from are otherwise unreachable.
+/// the app a clip came from are otherwise unreachable, and `label` because it is the name the panel
+/// shows for a labelled entry.
 public enum ClipboardFTSQuery {
     /// Trigram tokenization indexes three-character windows, so a shorter term matches nothing.
     public static let minimumTermLength = 3
 
     /// The external-content index's textual columns, in `ReluxSchema`'s declaration order.
-    public static let searchedColumns = "text_content source_name"
+    public static let searchedColumns = "text_content source_name label"
 
     public static func matchExpression(for raw: String) -> String? {
         // `sqlite3_bind_text` truncates at the first NUL, so an expression containing one would
