@@ -436,16 +436,11 @@ static CFMachPortRef ReluxSwipeTap = NULL;
 static CFRunLoopSourceRef ReluxSwipeTapSource = NULL;
 static bool ReluxTrackingNativeSwipe = false;
 
-// Augmented events re-enter the tap with source pid 0, exactly like hardware
-// ones, so our own events are counted out instead of recognized.
-static unsigned int ReluxSyntheticEventsInTap = 0;
-
 static CGEventRef ReluxSwipeTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
     (void)proxy;
     (void)context;
 
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        ReluxSyntheticEventsInTap = 0;
         ReluxTrackingNativeSwipe = false;
         if (ReluxSwipeTap) {
             CGEventTapEnable(ReluxSwipeTap, true);
@@ -458,14 +453,9 @@ static CGEventRef ReluxSwipeTapCallback(CGEventTapProxy proxy, CGEventType type,
         return event;
     }
 
-    // A stale count would let physical swipes slip through.
-    if (!ReluxSwipeInFlight()) {
-        ReluxSyntheticEventsInTap = 0;
-    }
-    if (ReluxSyntheticEventsInTap > 0) {
-        ReluxSyntheticEventsInTap--;
-        return event;
-    }
+    // Hardware events have source pid 0; posted ones, ours included, carry their
+    // poster's. Counting ours instead would miscount: physical events interleave
+    // with them as the fingers lift.
     if (CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID) != 0) {
         return event;
     }
@@ -537,7 +527,6 @@ static void ReluxRemoveSwipeTap(void) {
     CFMachPortInvalidate(ReluxSwipeTap);
     CFRelease(ReluxSwipeTap);
     ReluxSwipeTap = NULL;
-    ReluxSyntheticEventsInTap = 0;
     ReluxTrackingNativeSwipe = false;
 }
 
@@ -577,9 +566,6 @@ static bool ReluxPostDockSwipe(bool goRight, double velocity) {
             CGEventSetIntegerValueField(companion, (CGEventField)ReluxEventTypeField, ReluxCGSEventGesture);
         }
 
-        if (ReluxSwipeTap) {
-            ReluxSyntheticEventsInTap += companion ? 2 : 1;
-        }
         CGEventPost(kCGSessionEventTap, event);
         CFRelease(event);
         if (companion) {
