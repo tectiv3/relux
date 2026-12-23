@@ -5,10 +5,8 @@
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
 #import <mach/mach_time.h>
-#import <objc/runtime.h>
 #import <stdint.h>
 #import <string.h>
-#import <unistd.h>
 
 typedef int32_t CGSConnectionID;
 typedef CGSConnectionID (*CGSMainConnectionIDFn)(void);
@@ -72,22 +70,6 @@ static NSArray<NSDictionary *> *ReluxReadSpaces(CGSConnectionID connection) {
     return spaces;
 }
 
-// The synthetic gesture applies asynchronously, so poll the managed-display
-// census for the target Space to become active. Bounded: ~250 ms (25 attempts x 10 ms).
-static bool ReluxWaitForActiveSpace(CGSConnectionID connection, NSNumber *spaceID) {
-    for (int attempt = 0; attempt < 25; attempt++) {
-        for (NSDictionary *space in ReluxReadSpaces(connection)) {
-            if ([space[@"active"] boolValue] && [space[@"id"] isEqual:spaceID]) {
-                return true;
-            }
-        }
-        if (attempt < 24) {
-            usleep(10 * 1000);
-        }
-    }
-    return false;
-}
-
 // Undocumented CGEvent fields and CGS event/phase constants used by the
 // synthetic dock-swipe route (same layout as gechr/WhichSpace).
 enum {
@@ -106,6 +88,7 @@ enum {
 };
 
 enum {
+    ReluxCGSEventGesture = 29,
     ReluxCGSEventDockControl = 30,
 };
 
@@ -119,6 +102,7 @@ enum {
     ReluxGesturePhaseBegan = 1,
     ReluxGesturePhaseChanged = 2,
     ReluxGesturePhaseEnded = 4,
+    ReluxGesturePhaseCancelled = 8,
 };
 
 enum {
@@ -190,22 +174,22 @@ static int ReluxPreferenceInt(CFStringRef key, CFStringRef applicationID, CFStri
         return 0;
     }
     int result = 0;
-    if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+    if ([(__bridge id)value isKindOfClass:[NSNumber class]]) {
         result = [(__bridge NSNumber *)value intValue];
     }
     CFRelease(value);
     return result;
 }
 
-// Mirrors WhichSpace's preference read for macOS 27's "Swipe between Spaces"
-// requirement.
+// On macOS 27 the Dock ignores synthetic swipes while "Swipe between Spaces" is
+// off. Read-only on purpose: the trackpad setting belongs to the user.
 static bool ReluxSpaceSwipeGestureSettingEnabled(void) {
     if (!ReluxRequiresIOHIDPayload()) {
         return true;
     }
 
     NSArray<NSString *> *domains = @[
-        @"com.apple.AppleMultitrackTrackpad",
+        @"com.apple.AppleMultitouchTrackpad",
         @"com.apple.driver.AppleBluetoothMultitouch.trackpad",
     ];
     NSArray<NSString *> *deviceKeys = @[
@@ -236,92 +220,35 @@ static bool ReluxSpaceSwipeGestureSettingEnabled(void) {
     return false;
 }
 
-// Trackpad settings use this private backend, so a direct defaults write would
-// change the plist without updating Dock's live HID state.
-static void ReluxEnableSpaceSwipeGestureIfNeeded(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        if (ReluxSpaceSwipeGestureSettingEnabled()) {
-            return;
-        }
-
-        const char *path =
-            "/System/Library/PrivateFrameworks/PreferencePanesSupport.framework/PreferencePanesSupport";
-        if (dlopen(path, RTLD_NOW | RTLD_LOCAL) == NULL) {
-            NSLog(@"SpaceSwitch: could not load PreferencePanesSupport to enable 'Swipe between Spaces'.");
-            return;
-        }
-
-        Class backendClass = NSClassFromString(@"MTTGestureBackEnd");
-        SEL sharedSelector = NSSelectorFromString(@"sharedInstance");
-        if (!backendClass || ![backendClass respondsToSelector:sharedSelector]) {
-            NSLog(@"SpaceSwitch: MTTGestureBackEnd.sharedInstance is unavailable.");
-            return;
-        }
-
-        IMP sharedImp = class_getMethodImplementation(object_getClass((id)backendClass), sharedSelector);
-        if (!sharedImp) {
-            return;
-        }
-        id (*sharedInstance)(id, SEL) = (id (*)(id, SEL))sharedImp;
-        id backend = sharedInstance((id)backendClass, sharedSelector);
-        if (!backend) {
-            return;
-        }
-
-        SEL cloudSelector = NSSelectorFromString(@"setShouldSyncChangesToCloud:");
-        if ([backend respondsToSelector:cloudSelector]) {
-            IMP cloudImp = [backend methodForSelector:cloudSelector];
-            if (cloudImp) {
-                void (*setCloudSync)(id, SEL, BOOL) = (void (*)(id, SEL, BOOL))cloudImp;
-                setCloudSync(backend, cloudSelector, NO);
-            }
-        }
-
-        SEL swipeSelector = NSSelectorFromString(@"setFourFingerHorizSwipe:");
-        if (![backend respondsToSelector:swipeSelector]) {
-            NSLog(@"SpaceSwitch: MTTGestureBackEnd.setFourFingerHorizSwipe: is unavailable.");
-            return;
-        }
-        IMP swipeImp = [backend methodForSelector:swipeSelector];
-        if (!swipeImp) {
-            return;
-        }
-        void (*setSwipe)(id, SEL, NSInteger) = (void (*)(id, SEL, NSInteger))swipeImp;
-        setSwipe(backend, swipeSelector, 2);
-
-        if (!ReluxSpaceSwipeGestureSettingEnabled()) {
-            NSLog(@"SpaceSwitch: enabling 'Swipe between Spaces' did not take effect.");
-        }
-    });
-}
-
-static void ReluxWarnIfSpaceSwipeGestureDisabled(void) {
-    if (ReluxSpaceSwipeGestureSettingEnabled()) {
-        return;
-    }
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSLog(@"SpaceSwitch: 'Swipe between Spaces' is off; macOS 27 ignores synthetic dock swipes "
-              @"unless a horizontal three- or four-finger Space swipe is enabled in System Settings > Trackpad.");
-    });
-}
-
 // WhichSpace parks its active key window before switching on macOS 27 to avoid
 // a stranded menu bar. Relux's only window is a non-activating FloatingPanel
 // that joins every Space (.canJoinAllSpaces, .stationary), so it is never a
 // Space-bound frontmost window and needs no parking.
 
-static bool ReluxEnsureEventPostingAccess(void) {
-    if (CGPreflightPostEventAccess()) {
-        return true;
+// Swipes go to the session, not to one app. Since macOS 27.3 plain AX trust can
+// mean access to a single selected app, so ask about all applications there.
+static bool ReluxHasSystemWideAccess(void) {
+    if (@available(macOS 27.3, *)) {
+        // Resolved at runtime: SDKs older than 27.3 do not declare these.
+        CFStringRef const *option = dlsym(RTLD_DEFAULT, "kAXTrustedCheckOptionTargetBundleIdentifier");
+        CFStringRef const *allApplications = dlsym(RTLD_DEFAULT, "kAXTrustedCheckTargetAllApplications");
+        if (option && allApplications) {
+            return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{
+                (__bridge NSString *)*option: (__bridge NSString *)*allApplications,
+            });
+        }
     }
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSLog(@"SpaceSwitch: synthetic dock swipe requires Accessibility permission to post events; "
-              @"grant Relux access in System Settings > Privacy & Security > Accessibility.");
-    });
-    return false;
+    return CGPreflightPostEventAccess();
+}
+
+ReluxSpaceSwitchReadiness ReluxGetSpaceSwitchReadiness(void) {
+    if (!ReluxHasSystemWideAccess()) {
+        return ReluxSpaceSwitchReadinessNeedsAccessibility;
+    }
+    if (!ReluxSpaceSwipeGestureSettingEnabled()) {
+        return ReluxSpaceSwitchReadinessNeedsTrackpadGesture;
+    }
+    return ReluxSpaceSwitchReadinessReady;
 }
 
 static bool ReluxNaturalScrollingEnabled(void) {
@@ -333,7 +260,7 @@ static bool ReluxNaturalScrollingEnabled(void) {
     );
     bool natural = true;
     if (value) {
-        if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+        if ([(__bridge id)value isKindOfClass:[NSNumber class]]) {
             natural = [(__bridge NSNumber *)value intValue] != 0;
         }
         CFRelease(value);
@@ -488,10 +415,146 @@ static CGEventRef ReluxCreateDockSwipeEvent(int64_t phase, bool goRight, double 
     return augmented;
 }
 
+// While a posted swipe is still landing, CGS reports the old Space. Stepping from
+// it again would overshoot the last Space, which wedges the Dock on macOS 27, so
+// the predicted Space stays authoritative for this long.
+static const CFTimeInterval ReluxSwipeSettleInterval = 1.0;
+static CFAbsoluteTime ReluxLastSwipeTime = 0;
+static NSNumber *ReluxPredictedSpaceID = nil;
+static NSString *ReluxPredictedDisplay = nil;
+
+static bool ReluxSwipeInFlight(void) {
+    return CFAbsoluteTimeGetCurrent() - ReluxLastSwipeTime < ReluxSwipeSettleInterval;
+}
+
+// --- Native swipe suppression ---------------------------------------------
+// The trackpad setting that makes the Dock accept synthetic swipes also enables
+// its own animated swipe. Swallow the physical one so only ours takes effect.
+// All of this state is main-thread only: the tap runs on the main run loop.
+static bool ReluxSuppressionRequested = false;
+static CFMachPortRef ReluxSwipeTap = NULL;
+static CFRunLoopSourceRef ReluxSwipeTapSource = NULL;
+static bool ReluxTrackingNativeSwipe = false;
+
+// Augmented events re-enter the tap with source pid 0, exactly like hardware
+// ones, so our own events are counted out instead of recognized.
+static unsigned int ReluxSyntheticEventsInTap = 0;
+
+static CGEventRef ReluxSwipeTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
+    (void)proxy;
+    (void)context;
+
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        ReluxSyntheticEventsInTap = 0;
+        ReluxTrackingNativeSwipe = false;
+        if (ReluxSwipeTap) {
+            CGEventTapEnable(ReluxSwipeTap, true);
+        }
+        return event;
+    }
+
+    int64_t eventType = CGEventGetIntegerValueField(event, (CGEventField)ReluxEventTypeField);
+    if (eventType != ReluxCGSEventDockControl && eventType != ReluxCGSEventGesture) {
+        return event;
+    }
+
+    // A stale count would let physical swipes slip through.
+    if (!ReluxSwipeInFlight()) {
+        ReluxSyntheticEventsInTap = 0;
+    }
+    if (ReluxSyntheticEventsInTap > 0) {
+        ReluxSyntheticEventsInTap--;
+        return event;
+    }
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID) != 0) {
+        return event;
+    }
+
+    if (eventType == ReluxCGSEventGesture) {
+        return ReluxTrackingNativeSwipe ? NULL : event;
+    }
+    if (CGEventGetIntegerValueField(event, (CGEventField)ReluxGestureHIDTypeField) != ReluxIOHIDEventTypeFluidTouchGesture ||
+        CGEventGetIntegerValueField(event, (CGEventField)ReluxGestureSwipeMotionField) != ReluxGestureMotionHorizontal) {
+        return event;
+    }
+
+    switch (CGEventGetIntegerValueField(event, (CGEventField)ReluxGesturePhaseField)) {
+    case ReluxGesturePhaseBegan:
+        ReluxTrackingNativeSwipe = true;
+        return NULL;
+    case ReluxGesturePhaseEnded:
+        if (!ReluxTrackingNativeSwipe) {
+            return event;
+        }
+        ReluxTrackingNativeSwipe = false;
+        // The Dock needs the real ended event to close its gesture state;
+        // without motion it cannot switch a second time.
+        CGEventSetDoubleValueField(event, (CGEventField)ReluxGestureSwipeProgressField, 0);
+        CGEventSetDoubleValueField(event, (CGEventField)ReluxGestureSwipeVelocityXField, 0);
+        CGEventSetDoubleValueField(event, (CGEventField)ReluxGestureSwipeVelocityYField, 0);
+        return event;
+    case ReluxGesturePhaseCancelled:
+        if (!ReluxTrackingNativeSwipe) {
+            return event;
+        }
+        ReluxTrackingNativeSwipe = false;
+        return NULL;
+    default:
+        return ReluxTrackingNativeSwipe ? NULL : event;
+    }
+}
+
+static bool ReluxInstallSwipeTap(void) {
+    if (ReluxSwipeTap) {
+        return true;
+    }
+    CGEventMask mask = (1ULL << ReluxCGSEventGesture) | (1ULL << ReluxCGSEventDockControl);
+    ReluxSwipeTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                     mask, ReluxSwipeTapCallback, NULL);
+    if (!ReluxSwipeTap) {
+        return false;
+    }
+    ReluxSwipeTapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, ReluxSwipeTap, 0);
+    if (!ReluxSwipeTapSource) {
+        CFMachPortInvalidate(ReluxSwipeTap);
+        CFRelease(ReluxSwipeTap);
+        ReluxSwipeTap = NULL;
+        return false;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), ReluxSwipeTapSource, kCFRunLoopCommonModes);
+    CGEventTapEnable(ReluxSwipeTap, true);
+    return true;
+}
+
+static void ReluxRemoveSwipeTap(void) {
+    if (!ReluxSwipeTap) {
+        return;
+    }
+    CGEventTapEnable(ReluxSwipeTap, false);
+    CFRunLoopRemoveSource(CFRunLoopGetMain(), ReluxSwipeTapSource, kCFRunLoopCommonModes);
+    CFRelease(ReluxSwipeTapSource);
+    ReluxSwipeTapSource = NULL;
+    CFMachPortInvalidate(ReluxSwipeTap);
+    CFRelease(ReluxSwipeTap);
+    ReluxSwipeTap = NULL;
+    ReluxSyntheticEventsInTap = 0;
+    ReluxTrackingNativeSwipe = false;
+}
+
+bool ReluxSetNativeSwipeSuppressed(bool suppressed) {
+    // Before macOS 27 synthetic swipes work with the trackpad gesture off, so
+    // there is no native swipe to compete with.
+    ReluxSuppressionRequested = suppressed && ReluxRequiresIOHIDPayload();
+    if (!ReluxSuppressionRequested) {
+        ReluxRemoveSwipeTap();
+        return true;
+    }
+    return ReluxInstallSwipeTap();
+}
+
 static bool ReluxPostDockSwipe(bool goRight, double velocity) {
     // All three phases are required; with only two, switching fails while
-    // Mission Control is open. WhichSpace posts only these three and omits the
-    // companion kCGSEventGesture (field 55 = 29) event that ISS adds.
+    // Mission Control is open.
     const int64_t phases[] = {
         ReluxGesturePhaseBegan,
         ReluxGesturePhaseChanged,
@@ -502,31 +565,52 @@ static bool ReluxPostDockSwipe(bool goRight, double velocity) {
         if (!event) {
             return false;
         }
+        // macOS 27.0's Dock drops a dock-control event that arrives without a
+        // companion gesture event.
+        CGEventRef companion = NULL;
+        if (ReluxRequiresIOHIDPayload()) {
+            companion = CGEventCreate(NULL);
+            if (!companion) {
+                CFRelease(event);
+                return false;
+            }
+            CGEventSetIntegerValueField(companion, (CGEventField)ReluxEventTypeField, ReluxCGSEventGesture);
+        }
+
+        if (ReluxSwipeTap) {
+            ReluxSyntheticEventsInTap += companion ? 2 : 1;
+        }
         CGEventPost(kCGSessionEventTap, event);
         CFRelease(event);
+        if (companion) {
+            CGEventPost(kCGSessionEventTap, companion);
+            CFRelease(companion);
+        }
     }
     return true;
 }
 
-static bool ReluxActivateSpace(NSDictionary *target, CGSConnectionID connection, int delta) {
-    if (!ReluxEnsureEventPostingAccess()) {
-        return false;
-    }
-    ReluxEnableSpaceSwipeGestureIfNeeded();
-    ReluxWarnIfSpaceSwipeGestureDisabled();
-
+static bool ReluxActivateSpace(NSDictionary *target, int delta) {
     int steps = delta > 0 ? delta : -delta;
-    bool goRight = ReluxAugmentedSwipeGoesRight(delta > 0, ReluxNaturalScrollingEnabled());
-    // Scale velocity with the step count like WhichSpace so multi-Space jumps
-    // stay instant; each gesture moves exactly one Space.
+    bool goRight = delta > 0;
+    // Only HID-backed swipes follow the Natural scrolling preference.
+    if (ReluxRequiresIOHIDPayload()) {
+        goRight = ReluxAugmentedSwipeGoesRight(goRight, ReluxNaturalScrollingEnabled());
+    }
+    // Scale velocity with the step count so multi-Space jumps stay instant;
+    // each gesture moves exactly one Space.
     double velocity = ReluxSwipeVelocity * (double)steps;
+
+    ReluxLastSwipeTime = CFAbsoluteTimeGetCurrent();
+    ReluxPredictedSpaceID = target[@"id"];
+    ReluxPredictedDisplay = target[@"display"];
     for (int step = 0; step < steps; step++) {
         if (!ReluxPostDockSwipe(goRight, velocity)) {
+            ReluxPredictedSpaceID = nil;
             return false;
         }
     }
-
-    return ReluxWaitForActiveSpace(connection, target[@"id"]);
+    return true;
 }
 
 // Every display has a current Space, so "first active" always resolves to the
@@ -561,8 +645,12 @@ static NSArray<NSString *> *ReluxCursorDisplayIdentifiers(void) {
 }
 
 bool ReluxSwitchSpace(int delta) {
-    if (delta == 0) {
+    if (delta == 0 || ReluxGetSpaceSwitchReadiness() != ReluxSpaceSwitchReadinessReady) {
         return false;
+    }
+    // Access may have been granted after the first attempt to install the tap.
+    if (ReluxSuppressionRequested) {
+        ReluxInstallSwipeTap();
     }
     ReluxEnsureSkyLight();
 
@@ -612,6 +700,16 @@ bool ReluxSwitchSpace(int delta) {
         }
     }
     NSInteger index = [local indexOfObjectIdenticalTo:active];
+    if (ReluxPredictedSpaceID && ReluxSwipeInFlight() && [ReluxPredictedDisplay isEqual:active[@"display"]]) {
+        NSUInteger predicted = [local indexOfObjectPassingTest:^BOOL(NSDictionary *space, NSUInteger i, BOOL *stop) {
+            (void)i;
+            (void)stop;
+            return [space[@"id"] isEqual:ReluxPredictedSpaceID];
+        }];
+        if (predicted != NSNotFound) {
+            index = (NSInteger)predicted;
+        }
+    }
     if (index == NSNotFound) {
         return false;
     }
@@ -620,5 +718,5 @@ bool ReluxSwitchSpace(int delta) {
         return false;
     }
 
-    return ReluxActivateSpace(local[targetIndex], connection, delta);
+    return ReluxActivateSpace(local[targetIndex], delta);
 }

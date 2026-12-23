@@ -188,10 +188,24 @@ Only architectural/behavioral decisions with downstream implications. Not bug fi
 
 - Vendored Space-switching code lives in `Sources/Relux/SpaceSwitch/SpaceSwitch.m|.h` (originally `Sources/ISS/ISS.c|.h` from github.com/jurplel/InstantSpaceSwitcher, MIT)
 - Swift mixed-language support via `Relux-Bridging-Header.h` and `SWIFT_OBJC_BRIDGING_HEADER` setting in project.yml
-- `ReluxSwitchSpace(int delta)` requests the switch; the current implementation drives SkyLight's WMBridge sequence instead of synthetic dock-swipe events
-- Uses private SkyLight symbols (`CGSMainConnectionID`, `CGSCopyManagedDisplaySpaces`, `SLSBridgedShowSpacesOperation`/`HideSpaces`/`ManagedDisplaySetCurrentSpaceOperation`) resolved with `dlsym` for bounds checking
+- `ReluxSwitchSpace(int delta)` posts a synthetic Dock swipe (see *macOS 27.3* below); private CGS symbols (`CGSMainConnectionID`, `CGSCopyManagedDisplaySpaces`) are resolved with `dlsym` for bounds checking only
 - 4-finger horizontal swipes added to `GestureEngine` alongside existing 3-finger tracking, with separate state machines
 - Default bindings: 4-finger swipe left → `switchSpaceLeft`, right → `switchSpaceRight` (via `SystemAction` enum)
+
+### macOS 27.3 (2026-12-24)
+
+**Context**: 27.3's WindowManager rejects Space show/hide/switch requests from third-party apps, so the SkyLight `SLSBridged*` route used since macOS 27.0 changes the reported Space but not the screen. `invokeFallback` does not get around it.
+
+**Decision**: go back to synthetic Dock swipes, carrying the IOHID payload (CGEvent field 4205) and companion gesture event macOS 27 needs.
+- The Dock ignores synthetic swipes while the trackpad's "Swipe between Spaces" is off. Relux **never changes that setting**; `ReluxGetSpaceSwitchReadiness()` reads it and a toast says what to turn on. An earlier attempt enabled it silently through `MTTGestureBackEnd`, which was rejected.
+- With the setting on, the system's animated swipe would run as well, so a session event tap swallows physical horizontal Dock swipes. It is active only while gestures are enabled and a swipe is bound to switching Spaces. The final event is passed on with its motion zeroed so the Dock can close its gesture state.
+- `TouchBridge.c` keeps returning 0 from the touch callback. Consuming frames there is not used to suppress the native swipe.
+- 27.3 can limit Accessibility to selected apps, and `AXIsProcessTrusted` is true even then. Session-wide swipes need access to all apps, so that is what is checked.
+- `ReluxSwitchSpace` returns once the swipe is posted. It must not wait for the switch: the event tap runs on the main run loop and the swipe passes through it. The target Space is remembered for 1 s so rapid swipes do not overshoot the last Space.
+
+**Trade-off**: the native animated swipe is back whenever Relux is not running.
+
+**References**: gechr/WhichSpace (payload), jurplel/InstantSpaceSwitcher (companion event, swallowing the native swipe).
 
 ## Calculator Integer Division Crash
 

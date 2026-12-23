@@ -11,6 +11,7 @@ final class GestureBindingManager {
     private(set) var shortcutBindings: [ShortcutBinding]
     private let engine: GestureEngine
     private let settings: SettingsStore
+    private var gesturesEnabled = false
 
     init(settings: SettingsStore) {
         self.settings = settings
@@ -68,6 +69,7 @@ final class GestureBindingManager {
             bindings[index].action = action
         }
         save()
+        syncNativeSwipeSuppression()
     }
 
     func binding(for gesture: GestureType) -> GestureBinding? {
@@ -78,7 +80,7 @@ final class GestureBindingManager {
         registerAllShortcuts()
 
         if registry.isEnabled("gestures") {
-            engine.start()
+            syncWithExtension(enabled: true)
         }
     }
 
@@ -87,6 +89,22 @@ final class GestureBindingManager {
             engine.start()
         } else {
             engine.stop()
+        }
+        gesturesEnabled = enabled
+        syncNativeSwipeSuppression()
+    }
+
+    /// Takes over the native swipe only while a swipe is bound to switching Spaces,
+    /// so clearing those bindings gives the system gesture back.
+    private func syncNativeSwipeSuppression() {
+        let switchesSpaces = bindings.contains { binding in
+            switch binding.action {
+            case .system(.switchSpaceLeft), .system(.switchSpaceRight): true
+            default: false
+            }
+        }
+        if !ReluxSetNativeSwipeSuppressed(gesturesEnabled && switchesSpaces) {
+            log.error("Failed to create swipe event tap — check Accessibility permission")
         }
     }
 
@@ -202,9 +220,24 @@ final class GestureBindingManager {
         case .showDesktop:
             postKeyCombo(KeyCombo(keyCode: 103, modifierRawValue: 0))
         case .switchSpaceLeft:
-            _ = ReluxSwitchSpace(-1)
+            switchSpace(by: -1)
         case .switchSpaceRight:
-            _ = ReluxSwitchSpace(1)
+            switchSpace(by: 1)
+        }
+    }
+
+    private func switchSpace(by delta: Int32) {
+        switch ReluxGetSpaceSwitchReadiness() {
+        case .ready:
+            if !ReluxSwitchSpace(delta) {
+                log.debug("No Space to switch to, or the swipe could not be posted")
+            }
+        case .needsAccessibility:
+            log.error("Space switch blocked: no system-wide Accessibility access")
+            Toast.show("Switching Spaces needs Accessibility access to all apps")
+        case .needsTrackpadGesture:
+            log.error("Space switch blocked: Swipe between Spaces is off")
+            Toast.show("Turn on Trackpad › Swipe between Spaces (four fingers)")
         }
     }
 
