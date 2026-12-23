@@ -5,6 +5,7 @@
 #import <dlfcn.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <unistd.h>
 
 typedef int32_t CGSConnectionID;
 typedef CGSConnectionID (*CGSMainConnectionIDFn)(void);
@@ -80,7 +81,23 @@ static NSArray<NSDictionary *> *ReluxReadSpaces(CGSConnectionID connection) {
     return spaces;
 }
 
-static bool ReluxActivateSpace(NSDictionary *target, NSArray<NSDictionary *> *spaces) {
+// The fallback applies asynchronously, so poll the managed-display census for
+// the target Space to become active. Bounded: ~250 ms (25 attempts x 10 ms).
+static bool ReluxWaitForActiveSpace(CGSConnectionID connection, NSNumber *spaceID) {
+    for (int attempt = 0; attempt < 25; attempt++) {
+        for (NSDictionary *space in ReluxReadSpaces(connection)) {
+            if ([space[@"active"] boolValue] && [space[@"id"] isEqual:spaceID]) {
+                return true;
+            }
+        }
+        if (attempt < 24) {
+            usleep(10 * 1000);
+        }
+    }
+    return false;
+}
+
+static bool ReluxActivateSpace(NSDictionary *target, NSArray<NSDictionary *> *spaces, CGSConnectionID connection) {
     Class showClass = objc_getClass("SLSBridgedShowSpacesOperation");
     Class hideClass = objc_getClass("SLSBridgedHideSpacesOperation");
     Class currentClass = objc_getClass("SLSBridgedManagedDisplaySetCurrentSpaceOperation");
@@ -93,9 +110,10 @@ static bool ReluxActivateSpace(NSDictionary *target, NSArray<NSDictionary *> *sp
     // siblings hidden for the switch to take effect.
     NSMutableArray<NSNumber *> *hidden = [NSMutableArray array];
     for (NSDictionary *space in spaces) {
-        if ([space[@"display"] isEqual:target[@"display"]] && ![space[@"id"] isEqual:target[@"id"]]) {
-            [hidden addObject:space[@"id"]];
+        if (![space[@"display"] isEqual:target[@"display"]] || [space[@"id"] isEqual:target[@"id"]]) {
+            continue;
         }
+        [hidden addObject:space[@"id"]];
     }
 
     id<ReluxSpacesOperation> show = [(id<ReluxSpacesOperation>)[showClass alloc] initWithSpaces:@[target[@"id"]]];
@@ -107,11 +125,16 @@ static bool ReluxActivateSpace(NSDictionary *target, NSArray<NSDictionary *> *sp
         return false;
     }
 
-    SEL perform = sel_registerName("performWithWMBridgeDelegate");
-    ((void (*)(id, SEL))objc_msgSend)(show, perform);
-    ((void (*)(id, SEL))objc_msgSend)(hide, perform);
-    ((void (*)(id, SEL))objc_msgSend)(current, perform);
-    return true;
+    // macOS 27.3's WindowManager rejects bridged operations from third-party
+    // apps unless they hold com.apple.private.windowmanager.stubs, so
+    // performWithWMBridgeDelegate is a silent no-op; invokeFallback applies
+    // the operation directly instead.
+    SEL dispatch = sel_registerName("invokeFallback");
+    ((void (*)(id, SEL))objc_msgSend)(show, dispatch);
+    ((void (*)(id, SEL))objc_msgSend)(hide, dispatch);
+    ((void (*)(id, SEL))objc_msgSend)(current, dispatch);
+
+    return ReluxWaitForActiveSpace(connection, target[@"id"]);
 }
 
 // Every display has a current Space, so "first active" always resolves to the
@@ -202,5 +225,5 @@ bool ReluxSwitchSpace(int delta) {
         return false;
     }
 
-    return ReluxActivateSpace(local[targetIndex], allSpaces);
+    return ReluxActivateSpace(local[targetIndex], allSpaces, connection);
 }
