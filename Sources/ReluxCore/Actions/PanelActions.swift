@@ -87,10 +87,12 @@ public enum PanelActions {
 
     // MARK: - Clipboard panel
 
+    // swiftlint:disable:next function_parameter_count
     public static func clipboard(
         previousAppName: String,
         isRichText: Bool,
         isPinned: Bool,
+        hasLabel: Bool,
         activeFilter: String?,
         filters: [ClipboardFilterDescriptor]
     ) -> [ActionDescriptor] {
@@ -116,10 +118,18 @@ public enum PanelActions {
                 shortcut: "⌘⇧⏎"
             ))
         }
-        actions.append(ActionDescriptor(kind: .delete, label: "Delete", icon: "trash", shortcut: "⌫"))
+        actions.append(ActionDescriptor(kind: .delete, label: "Delete", icon: "trash", shortcut: "⌦"))
         actions.append(isPinned
-            ? ActionDescriptor(kind: .unpin, label: "Unpin", icon: "pin.slash", shortcut: nil)
-            : ActionDescriptor(kind: .pin, label: "Pin", icon: "pin", shortcut: nil))
+            ? ActionDescriptor(kind: .unpin, label: "Unpin", icon: "pin.slash", shortcut: "⌘P")
+            : ActionDescriptor(kind: .pin, label: "Pin", icon: "pin", shortcut: "⌘P"))
+        if isPinned || hasLabel {
+            actions.append(ActionDescriptor(
+                kind: .editLabel,
+                label: hasLabel ? "Edit Label…" : "Add Label…",
+                icon: "tag",
+                shortcut: nil
+            ))
+        }
         for filter in filters {
             let isActive = filter.rawValue == activeFilter
             actions.append(ActionDescriptor(

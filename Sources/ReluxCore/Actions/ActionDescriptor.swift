@@ -26,6 +26,7 @@ public enum ActionKind: Equatable, Sendable {
     case delete
     case pin
     case unpin
+    case editLabel
     /// Toggles the clipboard panel's type filter for this ClipboardTypeFilter raw value.
     case filter(String)
 

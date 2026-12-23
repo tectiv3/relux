@@ -2,7 +2,7 @@ import ReluxCore
 import XCTest
 
 final class ClipboardFTSQueryTests: XCTestCase {
-    private let columnFilter = "{text_content source_name} : "
+    private let columnFilter = "{text_content source_name label} : "
 
     func testTermsAreQuotedAndAndJoined() {
         XCTAssertEqual(

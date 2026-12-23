@@ -94,8 +94,9 @@ struct OverlayView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: 6)
             searchBar
+                .padding(.top, 6)
+                .panelDragRegion()
             Divider()
 
             ZStack(alignment: .bottomTrailing) {
@@ -129,6 +130,8 @@ struct OverlayView: View {
 
             Divider()
             bottomBar
+                .allowsHitTesting(false)
+                .panelDragRegion()
         }
         .frame(width: 750)
         .frame(maxHeight: .infinity)

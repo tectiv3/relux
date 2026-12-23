@@ -18,7 +18,9 @@ struct ClipboardHistoryView: View {
         searchDebounceNanos: ClipboardListModel.panelSearchDebounceNanos
     )
     @State private var menu = ActionSelection()
+    @State private var labelDraft: ClipboardLabelDraft?
     @FocusState private var isFilterFocused: Bool
+    @State private var movesCaretToEndOnFocus = false
 
     private var previousAppName: String {
         appState.previousApp?.localizedName ?? "App"
@@ -31,6 +33,7 @@ struct ClipboardHistoryView: View {
             previousAppName: previousAppName,
             isRichText: isRichText,
             isPinned: entry.isPinned,
+            hasLabel: entry.label != nil,
             activeFilter: model.typeFilter?.rawValue,
             filters: filterDescriptors
         ).map { descriptor in
@@ -39,8 +42,9 @@ struct ClipboardHistoryView: View {
                 case .paste: model.paste(entry)
                 case .copyToClipboard: model.copy(entry)
                 case .pasteFormatted: model.paste(entry, formatted: true)
-                case .delete: model.delete(entry)
-                case .pin, .unpin: model.togglePin(entry)
+                case .delete: model.requestDelete(entry)
+                case .pin, .unpin: togglePin(entry)
+                case .editLabel: editLabel(of: entry)
                 case let .filter(rawValue):
                     let filter = ClipboardTypeFilter(rawValue: rawValue)
                     model.setTypeFilter(model.typeFilter == filter ? nil : filter)
@@ -64,10 +68,44 @@ struct ClipboardHistoryView: View {
         menu.close()
     }
 
+    /// Pinning offers the label field right away; the pin itself is already stored, so dismissing
+    /// the field leaves an unlabelled pin.
+    private func togglePin(_ entry: ClipboardEntry) {
+        model.togglePin(entry)
+        if !entry.isPinned {
+            editLabel(of: entry)
+        }
+    }
+
+    private func editLabel(of entry: ClipboardEntry) {
+        labelDraft = ClipboardLabelDraft(entryID: entry.id, text: entry.label ?? "")
+    }
+
+    private func endLabelEditing() {
+        labelDraft = nil
+        focusFilter()
+    }
+
+    /// Returns to the filter so typing continues the query. Focusing a text field selects its
+    /// content, and the next keystroke would replace it, so the caret moves to the end once the
+    /// focus has arrived. A click into the field keeps the caret where the user put it.
+    private func focusFilter() {
+        guard !isFilterFocused else { return }
+        movesCaretToEndOnFocus = true
+        isFilterFocused = true
+    }
+
+    private func filterFocusChanged(_ isFocused: Bool) {
+        guard isFocused, movesCaretToEndOnFocus else { return }
+        movesCaretToEndOnFocus = false
+        (NSApp.keyWindow?.firstResponder as? NSTextView)?.moveToEndOfDocument(nil)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: 6)
             topBar
+                .padding(.top, 6)
+                .panelDragRegion()
             Divider()
 
             if let typeFilter = model.typeFilter {
@@ -107,6 +145,8 @@ struct ClipboardHistoryView: View {
             Spacer(minLength: 0)
             Divider()
             bottomBar
+                .allowsHitTesting(false)
+                .panelDragRegion()
         }
         .frame(width: 750)
         .frame(maxHeight: .infinity)
@@ -121,6 +161,14 @@ struct ClipboardHistoryView: View {
                     header: { actionMenuHeader }
                 )
             }
+            if let labelDraft {
+                ClipboardLabelEditor(draft: labelDraft) { label in
+                    model.setLabel(label, for: labelDraft.entryID)
+                    endLabelEditing()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .padding(8)
+            }
         }
         .onAppear {
             model.attach(to: appState)
@@ -132,6 +180,7 @@ struct ClipboardHistoryView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             guard appState.panelMode == .clipboard else { return }
+            labelDraft = nil
             model.reload()
             isFilterFocused = true
         }
@@ -139,20 +188,37 @@ struct ClipboardHistoryView: View {
             handleKeyPress(keyPress)
         }
         .background {
-            // Cmd+K to toggle actions
-            Button("") {
-                menu.toggle(isAvailable: model.selectedEntry != nil)
-            }
-            .keyboardShortcut("k", modifiers: .command)
-            .hidden()
+            Group {
+                // Cmd+K to toggle actions
+                Button("") {
+                    menu.toggle(isAvailable: model.selectedEntry != nil)
+                }
+                .keyboardShortcut("k", modifiers: .command)
 
-            // Cmd+Enter to copy to clipboard
-            Button("") {
-                guard let entry = model.selectedEntry else { return }
-                model.copy(entry)
+                // Cmd+Enter to copy to clipboard
+                Button("") {
+                    guard let entry = model.selectedEntry else { return }
+                    model.copy(entry)
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+
+                // Cmd+Shift+Enter to paste with formatting
+                Button("") {
+                    guard let entry = model.selectedEntry else { return }
+                    model.paste(entry, formatted: true)
+                }
+                .keyboardShortcut(.return, modifiers: [.command, .shift])
+
+                // Cmd+P to pin or unpin
+                Button("") {
+                    guard let entry = model.selectedEntry else { return }
+                    menu.close()
+                    togglePin(entry)
+                }
+                .keyboardShortcut("p", modifiers: .command)
             }
-            .keyboardShortcut(.return, modifiers: .command)
             .hidden()
+            .disabled(labelDraft != nil)
         }
     }
 
@@ -182,6 +248,7 @@ struct ClipboardHistoryView: View {
             .textFieldStyle(.plain)
             .font(.system(size: 16))
             .focused($isFilterFocused)
+            .onChange(of: isFilterFocused) { _, isFocused in filterFocusChanged(isFocused) }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -205,7 +272,7 @@ struct ClipboardHistoryView: View {
 
                         ForEach(section.rows) { row in
                             entryRow(entry: row.entry, isSelected: row.index == model.selectedIndex)
-                                .id(row.entry.id)
+                                .id(row.id)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
                                     model.select(row: row.index)
@@ -218,9 +285,9 @@ struct ClipboardHistoryView: View {
                     }
                 }
             }
-            // Keyed on the entry, not the index: a new result set can select row 0 again, and an
+            // Keyed on the row, not the index: a new result set can select row 0 again, and an
             // arrow key can move the selection without the list otherwise knowing to follow it.
-            .onChange(of: model.selectedEntry?.id) { _, newID in
+            .onChange(of: model.selectedRowID) { _, newID in
                 guard let newID else { return }
                 if model.selectionOrigin == .navigation {
                     withAnimation(.easeOut(duration: 0.12)) {
@@ -279,6 +346,9 @@ struct ClipboardHistoryView: View {
     }
 
     private func entryTitle(for entry: ClipboardEntry) -> String {
+        if let label = entry.label {
+            return label
+        }
         switch entry.contentType {
         case ContentType.image:
             if let width = entry.imageWidth, let height = entry.imageHeight {
@@ -327,6 +397,7 @@ struct ClipboardHistoryView: View {
                             .shadow(color: color.opacity(0.4), radius: 12)
                         Text(text.trimmingCharacters(in: .whitespacesAndNewlines))
                             .font(.system(size: 15, design: .monospaced))
+                            .textSelection(.enabled)
                             .foregroundColor(.secondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -431,11 +502,18 @@ struct ClipboardHistoryView: View {
 
             Spacer()
 
-            if model.selectedEntry != nil {
-                KeyboardHint(key: "⏎", label: "Paste to \(previousAppName)")
-                KeyboardHint(key: "⌦", label: "Delete")
+            if model.pendingDeleteID != nil {
+                Text("This entry is pinned.")
+                    .foregroundColor(.primary)
+                KeyboardHint(key: "⌦", label: "Delete anyway")
+                KeyboardHint(key: "esc", label: "Keep")
+            } else {
+                if model.selectedEntry != nil {
+                    KeyboardHint(key: "⏎", label: "Paste to \(previousAppName)")
+                    KeyboardHint(key: "⌦", label: "Delete")
+                }
+                KeyboardHint(key: "⌘K", label: "Actions")
             }
-            KeyboardHint(key: "⌘K", label: "Actions")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -465,11 +543,31 @@ struct ClipboardHistoryView: View {
 
     // MARK: - Key Handling
 
+    /// A key that writes text, as opposed to a command chord or a function key (which AppKit reports
+    /// as private-use characters).
+    private func isTyping(_ keyPress: KeyPress) -> Bool {
+        keyPress.modifiers.isDisjoint(with: [.command, .control])
+            && !keyPress.characters.isEmpty
+            && keyPress.characters.unicodeScalars.allSatisfy { scalar in
+                !CharacterSet.controlCharacters.contains(scalar) && !(0xF700 ... 0xF8FF).contains(scalar.value)
+            }
+    }
+
     private func handleKeyPress(_ keyPress: KeyPress) -> KeyPress.Result {
+        // The label field owns the keyboard while it is open; only Escape is the panel's.
+        if labelDraft != nil {
+            guard keyPress.key == .escape else { return .ignored }
+            endLabelEditing()
+            return .handled
+        }
         // Escape — clear filter first, close actions, then let panel dismiss
         if keyPress.key == .escape {
             if menu.isOpen {
                 menu.close()
+                return .handled
+            }
+            if model.pendingDeleteID != nil {
+                model.cancelPendingDelete()
                 return .handled
             }
             if model.typeFilter != nil {
@@ -513,10 +611,16 @@ struct ClipboardHistoryView: View {
         // Forward delete — delete selected entry
         if keyPress.key == .deleteForward {
             if !menu.isOpen, let entry = model.selectedEntry {
-                model.delete(entry)
+                model.requestDelete(entry)
                 return .handled
             }
             return .ignored
+        }
+        // Selecting text in the preview takes focus from the filter; typing gives it back.
+        if !isFilterFocused, !menu.isOpen, isTyping(keyPress) {
+            model.searchText += keyPress.characters
+            focusFilter()
+            return .handled
         }
 
         return .ignored

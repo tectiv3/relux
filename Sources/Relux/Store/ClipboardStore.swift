@@ -22,6 +22,8 @@ struct ClipboardEntry: Identifiable, Equatable, Sendable {
     let createdAt: Date
     let updatedAt: Date
     let pinnedAt: Date?
+    /// Name the user gave the entry; never empty, see `ClipboardStore.setLabel`.
+    let label: String?
     var isPinned: Bool {
         pinnedAt != nil
     }
@@ -108,7 +110,7 @@ final class ClipboardStore {
         let sql = """
         SELECT id, content_type, text_content, NULL, image_path, \
         image_width, image_height, image_size, source_app, \
-        source_name, char_count, word_count, created_at, updated_at, pinned_at \
+        source_name, char_count, word_count, created_at, updated_at, pinned_at, label \
         FROM clipboard_history \
         ORDER BY CASE WHEN pinned_at IS NOT NULL THEN 0 ELSE 1 END, pinned_at ASC, updated_at DESC \
         LIMIT ?
@@ -146,8 +148,8 @@ final class ClipboardStore {
     /// user's own clipboard also has little signal: every hit is a literal substring.
     ///
     /// The index is trigram-tokenized (schema 3), so a query matches any substring of three or
-    /// more characters in `text_content` or `source_name` — mid-word, sub-word CJK and source app
-    /// names included.
+    /// more characters in `text_content`, `source_name` or `label` — mid-word, sub-word CJK and
+    /// source app names included.
     ///
     /// `nil` means the FTS index could not answer at all: the query has a term shorter than three
     /// characters (which no trigram index can match, see `ClipboardFTSQuery`), or the table is
@@ -161,7 +163,7 @@ final class ClipboardStore {
         var sql = """
         SELECT h.id, h.content_type, h.text_content, NULL, h.image_path, \
         h.image_width, h.image_height, h.image_size, h.source_app, \
-        h.source_name, h.char_count, h.word_count, h.created_at, h.updated_at, h.pinned_at \
+        h.source_name, h.char_count, h.word_count, h.created_at, h.updated_at, h.pinned_at, h.label \
         FROM clipboard_fts \
         JOIN clipboard_history h ON h.id = clipboard_fts.rowid \
         WHERE clipboard_fts MATCH ?
@@ -171,11 +173,11 @@ final class ClipboardStore {
             let placeholders = Array(repeating: "?", count: contentTypes.count).joined(separator: ", ")
             sql += " AND h.content_type IN (\(placeholders))"
         }
-        // Chronological, matching the unfiltered page (`fetchAll`): pinned first, then most
-        // recently used. `id DESC` breaks equal timestamps so the order is deterministic.
+        // The unfiltered page's order (`fetchAll`): pins in the order they were pinned, then most
+        // recently used. The panel draws rows in that order and selects by index into it. `id DESC` breaks equal timestamps so the order is deterministic.
         sql += """
          ORDER BY CASE WHEN h.pinned_at IS NOT NULL THEN 0 ELSE 1 END, \
-        h.updated_at DESC, h.id DESC \
+        h.pinned_at ASC, h.updated_at DESC, h.id DESC \
         LIMIT ?
         """
 
@@ -262,6 +264,21 @@ final class ClipboardStore {
         }
     }
 
+    /// Names an entry, or removes its name when `label` is blank. The label outlives an unpin, so
+    /// unpinning by mistake does not lose it.
+    func setLabel(id: Int64, label: String) {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sql = "UPDATE clipboard_history SET label = ? WHERE id = ?"
+        do {
+            let statement = try database.prepare(sql)
+            try statement.bind(1, trimmed.isEmpty ? nil : trimmed)
+            try statement.bind(2, id)
+            try statement.stepToCompletion()
+        } catch {
+            log.warning("setLabel failed for id \(id): \(error)")
+        }
+    }
+
     // MARK: - Delete
 
     func delete(id: Int64) throws {
@@ -345,7 +362,7 @@ final class ClipboardStore {
         let sql = """
         SELECT id, content_type, text_content, raw_data, image_path, \
         image_width, image_height, image_size, source_app, \
-        source_name, char_count, word_count, created_at, updated_at, pinned_at \
+        source_name, char_count, word_count, created_at, updated_at, pinned_at, label \
         FROM clipboard_history WHERE id = ?
         """
         guard let statement = try? database.prepare(sql) else { return nil }
@@ -374,7 +391,8 @@ final class ClipboardStore {
             wordCount: intColumn(statement, 11),
             createdAt: Date(timeIntervalSince1970: createdAt),
             updatedAt: Date(timeIntervalSince1970: updatedRaw > 0 ? updatedRaw : createdAt),
-            pinnedAt: statement.columnDouble(14).map { Date(timeIntervalSince1970: $0) }
+            pinnedAt: statement.columnDouble(14).map { Date(timeIntervalSince1970: $0) },
+            label: statement.columnText(15)
         )
     }
 

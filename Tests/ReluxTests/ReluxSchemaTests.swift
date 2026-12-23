@@ -60,7 +60,7 @@ final class ReluxSchemaTests: XCTestCase {
     func testMigrationRecordsVersion() throws {
         let database = try makeDatabase()
         XCTAssertEqual(try database.userVersion, ReluxSchema.version)
-        XCTAssertEqual(ReluxSchema.version, 3)
+        XCTAssertEqual(ReluxSchema.version, 4)
     }
 
     /// A database that already holds clipboard rows when the clipboard migrations run: the FTS
@@ -88,7 +88,7 @@ final class ReluxSchemaTests: XCTestCase {
 
         try ReluxSchema.migrate(database)
 
-        XCTAssertEqual(try database.userVersion, 3)
+        XCTAssertEqual(try database.userVersion, ReluxSchema.version)
         let match = try database.prepare("SELECT rowid FROM clipboard_fts WHERE clipboard_fts MATCH ?")
         try match.bind(1, "\"sphinx\"")
         var ids: [Int64] = []
@@ -137,7 +137,7 @@ final class ReluxSchemaTests: XCTestCase {
 
         try ReluxSchema.migrate(database)
 
-        XCTAssertEqual(try database.userVersion, 3)
+        XCTAssertEqual(try database.userVersion, ReluxSchema.version)
         XCTAssertEqual(try rowCount(of: "clipboard_history", database: database), 3, "no row may be lost")
         XCTAssertEqual(try matchIDs("\"esktop\"", database: database), [1])
         XCTAssertEqual(try matchIDs("\"Saf\"", database: database), [1])
@@ -176,6 +176,40 @@ final class ReluxSchemaTests: XCTestCase {
         try database.execute("INSERT INTO clipboard_fts(clipboard_fts) VALUES('integrity-check')")
     }
 
+    /// Version 3 is what every install before labels has: the rows, their pins and the index have to
+    /// survive, and the new column has to be searchable for rows labelled afterwards.
+    func testV3DatabaseGainsSearchableLabels() throws {
+        let database = try makeV2Database()
+        try database.execute("DROP TRIGGER clipboard_fts_ai")
+        try database.execute("DROP TRIGGER clipboard_fts_ad")
+        try database.execute("DROP TRIGGER clipboard_fts_au")
+        try database.execute("DROP TABLE clipboard_fts")
+        for statement in Self.v3FTSStatements {
+            try database.execute(statement)
+        }
+        try database.execute("PRAGMA user_version = 3")
+        try database.execute("""
+            INSERT INTO clipboard_history
+                (id, content_type, text_content, source_name, created_at, updated_at, pinned_at)
+            VALUES (1, 'text', 'remote desktop notes', 'Safari', 1000, 1000, 1500),
+                   (2, 'image', NULL, NULL, 2000, 2000, NULL)
+        """)
+
+        try ReluxSchema.migrate(database)
+
+        XCTAssertEqual(try database.userVersion, ReluxSchema.version)
+        XCTAssertEqual(try rowCount(of: "clipboard_history", database: database), 2, "no row may be lost")
+        XCTAssertEqual(try rowCount(of: "clipboard_history WHERE pinned_at = 1500", database: database), 1)
+        XCTAssertEqual(try matchIDs("\"esktop\"", database: database), [1])
+        XCTAssertEqual(try matchIDs("\"Saf\"", database: database), [1])
+
+        try database.execute("UPDATE clipboard_history SET label = 'Wallpaper' WHERE id = 2")
+        XCTAssertEqual(try matchIDs("\"allpap\"", database: database), [2])
+        try database.execute("DELETE FROM clipboard_history WHERE id = 2")
+        XCTAssertEqual(try matchIDs("\"allpap\"", database: database), [])
+        try database.execute("INSERT INTO clipboard_fts(clipboard_fts) VALUES('integrity-check')")
+    }
+
     func testMigrationIsIdempotent() throws {
         let database = try makeDatabase()
         try ReluxSchema.migrate(database)
@@ -210,7 +244,7 @@ final class ReluxSchemaTests: XCTestCase {
         XCTAssertTrue(try statement.step())
         XCTAssertEqual(statement.columnDouble(1), 2000, "backfill must not touch an existing updated_at")
         XCTAssertEqual(statement.columnDouble(2), 3000)
-        XCTAssertEqual(try database.userVersion, 3)
+        XCTAssertEqual(try database.userVersion, ReluxSchema.version)
     }
 
     func testOldSchemaGetsMissingColumnsAndBackfill() throws {
@@ -266,7 +300,7 @@ final class ReluxSchemaTests: XCTestCase {
         XCTAssertTrue(try statement.step())
         XCTAssertEqual(statement.columnText(0), "legacy")
         XCTAssertTrue(statement.isNull(1))
-        XCTAssertEqual(try database.userVersion, 3)
+        XCTAssertEqual(try database.userVersion, ReluxSchema.version)
     }
 
     func testTranslationUpdatedAtIsNullable() throws {
@@ -420,6 +454,40 @@ final class ReluxSchemaTests: XCTestCase {
         "INSERT INTO clipboard_fts(clipboard_fts) VALUES('rebuild')",
     ]
 
+    /// The version 3 FTS schema, verbatim, for the same reason as `v2FTSStatements`.
+    private static let v3FTSStatements = [
+        """
+        CREATE VIRTUAL TABLE clipboard_fts USING fts5(
+            text_content,
+            source_name,
+            content='clipboard_history',
+            content_rowid='id',
+            tokenize='trigram remove_diacritics 1'
+        )
+        """,
+        """
+        CREATE TRIGGER clipboard_fts_ai AFTER INSERT ON clipboard_history BEGIN
+            INSERT INTO clipboard_fts(rowid, text_content, source_name)
+            VALUES (new.id, new.text_content, new.source_name);
+        END
+        """,
+        """
+        CREATE TRIGGER clipboard_fts_ad AFTER DELETE ON clipboard_history BEGIN
+            INSERT INTO clipboard_fts(clipboard_fts, rowid, text_content, source_name)
+            VALUES ('delete', old.id, old.text_content, old.source_name);
+        END
+        """,
+        """
+        CREATE TRIGGER clipboard_fts_au AFTER UPDATE OF text_content, source_name
+        ON clipboard_history BEGIN
+            INSERT INTO clipboard_fts(clipboard_fts, rowid, text_content, source_name)
+            VALUES ('delete', old.id, old.text_content, old.source_name);
+            INSERT INTO clipboard_fts(rowid, text_content, source_name)
+            VALUES (new.id, new.text_content, new.source_name);
+        END
+        """,
+    ]
+
     private func makeV2Database() throws -> SQLiteDatabase {
         let database = try makeFreshShapedDatabase()
         for statement in Self.v2FTSStatements {
@@ -477,12 +545,12 @@ final class ReluxSchemaTests: XCTestCase {
 
         try ReluxSchema.migrate(database)
 
-        XCTAssertEqual(ReluxSchema.version, 3)
+        XCTAssertEqual(ReluxSchema.version, 4)
         XCTAssertEqual(try database.userVersion, ReluxSchema.version)
 
         let after = try masterRows(database)
         // Lossless rebuild detection: a table's `rootpage` only changes when it is dropped and
-        // recreated, so comparing the table rows whole (sql *and* rootpage) also catches a rebuild
+        // recreated, so comparing it also catches a rebuild
         // that a `CREATE TABLE IF NOT EXISTS` would otherwise hide behind an identical schema text.
         // The FTS shadow tables and the three sync triggers are what migration 2 adds, so they are
         // excluded here and asserted separately below.
@@ -493,9 +561,19 @@ final class ReluxSchemaTests: XCTestCase {
             }
         }
         XCTAssertEqual(
-            historyTables(after),
-            historyTables(before),
-            "migration must not rebuild or rewrite either table"
+            historyTables(after).map { "\($0.name)@\($0.rootPage)" },
+            historyTables(before).map { "\($0.name)@\($0.rootPage)" },
+            "migration must not rebuild either table"
+        )
+        XCTAssertEqual(
+            historyTables(after).filter { $0.name == "translation_history" },
+            historyTables(before).filter { $0.name == "translation_history" },
+            "nor rewrite the translation table"
+        )
+        XCTAssertEqual(
+            try columnNames(of: "clipboard_history", database: database).last,
+            "label",
+            "the clipboard table only gains the label column"
         )
         let added = Set(after.map(\.name)).subtracting(before.map(\.name))
         let ftsAdditions = added.filter { $0.hasPrefix("clipboard_fts") }

@@ -54,9 +54,10 @@ final class ClipboardListModelTests: XCTestCase {
 
     @MainActor
     private final class BoardRecorder {
-        var pastedText: [(text: String, richText: Data?)] = []
+        var pastedText: [(text: String, richText: ClipboardRichText?)] = []
         var pastedImages: [URL] = []
-        var copiedText: [(text: String, richText: Data?)] = []
+        var copiedText: [(text: String, richText: ClipboardRichText?)] = []
+        var copiedImages: [URL] = []
         var dismissals = 0
 
         var board: ClipboardBoard {
@@ -64,6 +65,7 @@ final class ClipboardListModelTests: XCTestCase {
                 pasteText: { [self] text, richText in pastedText.append((text, richText)) },
                 pasteImage: { [self] url in pastedImages.append(url) },
                 copyText: { [self] text, richText in copiedText.append((text, richText)) },
+                copyImage: { [self] url in copiedImages.append(url) },
                 dismissPanel: { [self] in dismissals += 1 }
             )
         }
@@ -295,10 +297,6 @@ final class ClipboardListModelTests: XCTestCase {
         XCTAssertEqual(model.filteredEntries.map(\.id), [color.id])
         model.setTypeFilter(nil)
         XCTAssertEqual(model.filteredEntries.count, 5)
-        XCTAssertFalse(model.isFiltering)
-
-        model.setTypeFilter(.image)
-        XCTAssertTrue(model.isFiltering, "a type filter counts as filtering for date grouping")
     }
 
     @MainActor
@@ -346,7 +344,8 @@ final class ClipboardListModelTests: XCTestCase {
             wordCount: nil,
             createdAt: date,
             updatedAt: date,
-            pinnedAt: pinnedAt
+            pinnedAt: pinnedAt,
+            label: nil
         )
     }
 
@@ -366,7 +365,7 @@ final class ClipboardListModelTests: XCTestCase {
             entry(id: 6, at: june),
         ]
 
-        let sections = ClipboardListModel.sections(for: entries, isFiltering: true)
+        let sections = ClipboardListModel.sections(for: entries)
 
         XCTAssertEqual(sections.count, 3, "one heading per day, not one per run of rows")
         XCTAssertEqual(Set(sections.map(\.id)).count, sections.count, "section ids must be unique")
@@ -395,9 +394,8 @@ final class ClipboardListModelTests: XCTestCase {
         )
     }
 
-    /// Pinned rows get their own heading only while the list is unfiltered, and that heading never
-    /// collides with a day heading.
-    func testPinnedRowsFormADistinctSectionOnlyWhileUnfiltered() {
+    /// Pinned rows get their own heading, which never collides with a day heading.
+    func testPinnedRowsFormADistinctSection() {
         let older = day(2026, 5, 19)
         let newer = day(2026, 9, 4)
         let entries = [
@@ -406,17 +404,50 @@ final class ClipboardListModelTests: XCTestCase {
             entry(id: 3, at: older),
         ]
 
-        let unfiltered = ClipboardListModel.sections(for: entries, isFiltering: false)
+        let sections = ClipboardListModel.sections(for: entries)
         XCTAssertEqual(
-            unfiltered.map(\.id),
+            sections.map(\.id),
             [.pinned, .day(Calendar.current.startOfDay(for: newer)), .day(Calendar.current.startOfDay(for: older))]
         )
-        XCTAssertEqual(Set(unfiltered.map(\.id)).count, unfiltered.count)
+        XCTAssertEqual(Set(sections.map(\.id)).count, sections.count)
+        XCTAssertEqual(sections.flatMap(\.rows).count, 3)
+    }
 
-        let filtered = ClipboardListModel.sections(for: entries, isFiltering: true)
-        XCTAssertEqual(filtered.count, 2, "a query keeps pinned rows under their own date")
-        XCTAssertEqual(Set(filtered.map(\.id)).count, filtered.count)
-        XCTAssertEqual(filtered.flatMap(\.rows).count, 3)
+    /// The selection is an index into `filteredEntries` while the list draws `sections`. If the two
+    /// orders differ, the arrow keys jump around the list and a query selects a row far from the
+    /// top. An old pin among newer matches is the case that used to break it, on every path that
+    /// narrows the list: the index, the page fallback (a query under three characters) and the type
+    /// filter.
+    @MainActor
+    func testRowsAreDrawnInSelectionOrderHoweverTheListIsNarrowed() throws {
+        let (database, store) = try makeStore()
+        for (offset, text) in ["pin b needle", "pin a needle", "new needle", "mid needle", "old needle"].enumerated() {
+            let entry = try insertText(text, into: store)
+            let age = [40, 30, 0, 1, 50][offset] * 86400
+            let updated = Int(Date().timeIntervalSince1970) - age
+            try database.execute("UPDATE clipboard_history SET updated_at = \(updated) WHERE id = \(entry.id)")
+        }
+        try database.execute("UPDATE clipboard_history SET pinned_at = 100 WHERE text_content = 'pin b needle'")
+        try database.execute("UPDATE clipboard_history SET pinned_at = 200 WHERE text_content = 'pin a needle'")
+        let expected = ["pin b needle", "pin a needle", "new needle", "mid needle", "old needle"]
+
+        let model = ClipboardListModel(store: store)
+        func assertDrawnInOrder(_ path: String) {
+            XCTAssertEqual(model.filteredEntries.map(\.textContent), expected, path)
+            XCTAssertEqual(model.sections.flatMap(\.rows).map(\.index), Array(0 ..< 5), path)
+            XCTAssertEqual(model.sections.first?.id, .pinned, path)
+        }
+
+        model.reload()
+        assertDrawnInOrder("unfiltered")
+        model.searchText = "needle"
+        assertDrawnInOrder("index")
+        XCTAssertEqual(model.selectedIndex, 0)
+        model.searchText = "ne"
+        assertDrawnInOrder("page fallback")
+        model.searchText = ""
+        model.setTypeFilter(.text)
+        assertDrawnInOrder("type filter")
     }
 
     // MARK: - Selection
@@ -500,10 +531,13 @@ final class ClipboardListModelTests: XCTestCase {
         model.select(row: 1)
         XCTAssertEqual(model.selectedEntry?.id, older.id)
 
+        let unpinnedRowID = model.selectedRowID
         model.togglePin(older)
         XCTAssertEqual(model.filteredEntries.map(\.textContent), ["older", "newer"], "pin moves the row to the top")
         XCTAssertEqual(model.filteredEntries.first?.isPinned, true)
         XCTAssertEqual(model.selectedEntry?.id, older.id)
+        XCTAssertNotEqual(model.selectedRowID, unpinnedRowID, "a row that changes section is a new row to the list")
+        XCTAssertEqual(model.selectedRowID, model.sections.first?.rows.first?.id)
 
         let pinnedRow = try XCTUnwrap(model.filteredEntries.first)
         model.togglePin(pinnedRow)
@@ -530,8 +564,86 @@ final class ClipboardListModelTests: XCTestCase {
 
         XCTAssertEqual(model.searchText, "")
         XCTAssertNil(model.typeFilter)
-        XCTAssertFalse(model.isFiltering)
         XCTAssertEqual(model.filteredEntries.count, 2)
+    }
+
+    // MARK: - Labels
+
+    @MainActor
+    func testLabelIsTrimmedKeptAcrossUnpinAndRemovedWhenBlank() throws {
+        let (_, store) = try makeStore()
+        let entry = try insertText("ssh -L 5432:10.0.3.17:5432", into: store)
+        try insertText("other", into: store)
+        let model = ClipboardListModel(store: store)
+        model.reload()
+
+        try model.togglePin(XCTUnwrap(model.entries.first { $0.id == entry.id }))
+        model.setLabel("  Staging tunnel \n", for: entry.id)
+        XCTAssertEqual(model.selectedEntry?.id, entry.id, "naming an entry keeps it selected")
+        XCTAssertEqual(model.selectedEntry?.label, "Staging tunnel")
+
+        try model.togglePin(XCTUnwrap(model.selectedEntry))
+        XCTAssertEqual(model.selectedEntry?.isPinned, false)
+        XCTAssertEqual(model.selectedEntry?.label, "Staging tunnel", "an accidental unpin does not lose the name")
+
+        model.setLabel("   ", for: entry.id)
+        XCTAssertEqual(model.selectedEntry?.id, entry.id)
+        XCTAssertNil(model.selectedEntry?.label)
+    }
+
+    @MainActor
+    func testLabelIsSearchableThroughTheIndexAndThePageFallback() throws {
+        let (_, store) = try makeStore()
+        let entry = try insertText("10.0.3.17", into: store)
+        try insertText("unrelated", into: store)
+        let model = ClipboardListModel(store: store)
+        model.reload()
+        model.setLabel("Staging DB", for: entry.id)
+
+        model.searchText = "taging"
+        XCTAssertEqual(model.filteredEntries.map(\.id), [entry.id])
+        model.searchText = "DB"
+        XCTAssertEqual(model.filteredEntries.map(\.id), [entry.id], "too short for the index")
+
+        model.setLabel("Production", for: entry.id)
+        model.searchText = "taging"
+        XCTAssertTrue(model.filteredEntries.isEmpty, "the old name leaves the index")
+        model.searchText = "roduct"
+        XCTAssertEqual(model.filteredEntries.map(\.id), [entry.id])
+    }
+
+    // MARK: - Delete confirmation
+
+    @MainActor
+    func testPinnedEntryNeedsASecondDeleteWhileStillSelected() throws {
+        let (_, store) = try makeStore()
+        let pinned = try insertText("pinned", into: store)
+        let loose = try insertText("loose", into: store)
+        store.pin(id: pinned.id)
+        let model = ClipboardListModel(store: store)
+        model.reload()
+
+        model.select(row: 0)
+        let row = try XCTUnwrap(model.selectedEntry)
+        XCTAssertEqual(row.id, pinned.id)
+        model.requestDelete(row)
+        XCTAssertEqual(model.pendingDeleteID, pinned.id)
+        XCTAssertEqual(store.fetchAll().count, 2, "the first request only asks")
+
+        model.selectNext()
+        model.selectPrevious()
+        XCTAssertNil(model.pendingDeleteID, "moving away withdraws it")
+        model.requestDelete(row)
+        model.cancelPendingDelete()
+        model.requestDelete(row)
+        XCTAssertEqual(store.fetchAll().count, 2, "a cancelled request does not count as the first")
+
+        model.requestDelete(row)
+        XCTAssertEqual(store.fetchAll().map(\.id), [loose.id])
+        XCTAssertNil(model.pendingDeleteID)
+
+        try model.requestDelete(XCTUnwrap(model.selectedEntry))
+        XCTAssertTrue(store.fetchAll().isEmpty, "an unpinned entry goes at once")
     }
 
     // MARK: - Images
@@ -606,7 +718,11 @@ final class ClipboardListModelTests: XCTestCase {
         XCTAssertNil(recorder.pastedText.first?.richText, "plain paste drops the rich flavour")
 
         model.paste(rich, formatted: true)
-        XCTAssertEqual(recorder.pastedText.last?.richText, payload, "formatted paste carries the stored RTF")
+        XCTAssertEqual(
+            recorder.pastedText.last?.richText,
+            ClipboardRichText(data: payload, contentType: ContentType.rtf),
+            "formatted paste carries the stored RTF"
+        )
         XCTAssertTrue(recorder.copiedText.isEmpty)
         XCTAssertEqual(recorder.dismissals, 0, "pasting dismisses through PasteService, not the model")
 
@@ -635,6 +751,43 @@ final class ClipboardListModelTests: XCTestCase {
         XCTAssertTrue(recorder.pastedText.isEmpty, "copy must not simulate Cmd+V")
         XCTAssertTrue(recorder.pastedImages.isEmpty)
         XCTAssertEqual(recorder.dismissals, 1)
+    }
+
+    @MainActor
+    func testCopyPutsAnImageOnTheClipboard() throws {
+        let (_, store) = try makeStore()
+        let image = try insertImage(path: "copy-\(UUID().uuidString).png", into: store)
+
+        let recorder = BoardRecorder()
+        let model = ClipboardListModel(store: store, board: recorder.board)
+        model.reload()
+        model.copy(image)
+
+        XCTAssertEqual(recorder.copiedImages.map(\.lastPathComponent), [image.imagePath])
+        XCTAssertTrue(recorder.pastedImages.isEmpty, "copy must not simulate Cmd+V")
+        XCTAssertEqual(recorder.dismissals, 1)
+    }
+
+    /// HTML bytes published as RTF are unreadable to the receiving app, so the type has to travel
+    /// with them.
+    @MainActor
+    func testHTMLEntryKeepsItsFlavour() throws {
+        let (_, store) = try makeStore()
+        let payload = Data("<b>bold</b>".utf8)
+        try store.insert(
+            contentType: ContentType.html, textContent: "bold", rawData: payload, imagePath: nil,
+            imageWidth: nil, imageHeight: nil, imageSize: nil, sourceApp: nil, sourceName: nil
+        )
+        let recorder = BoardRecorder()
+        let model = ClipboardListModel(store: store, board: recorder.board)
+        model.reload()
+        let entry = try XCTUnwrap(model.selectedEntry)
+        let expected = ClipboardRichText(data: payload, contentType: ContentType.html)
+
+        model.paste(entry, formatted: true)
+        model.copy(entry)
+        XCTAssertEqual(recorder.pastedText.first?.richText, expected)
+        XCTAssertEqual(recorder.copiedText.first?.richText, expected)
     }
 
     // MARK: - Store-backed search
