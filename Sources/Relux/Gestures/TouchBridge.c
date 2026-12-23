@@ -1,7 +1,10 @@
 #include "TouchBridge.h"
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <sys/sysctl.h>
 
 // --- ABI layout guards ----------------------------------------------------
 // These mirror the private MultitouchSupport.framework MTTouch layout. If Apple
@@ -30,11 +33,11 @@ _Static_assert(sizeof(ReluxTouch) == 32, "unexpected ReluxTouch size");
 #define RELUX_MAX_TOUCHES 32
 
 // The framework's own callback typedef returns void, but the classic ABI
-// contract is int32_t returning 0 to keep the frame flowing to the system
-// recognizer. A void-returning callback leaves whatever happened to be in the
-// return register; on macOS 27 that garbage is read as "consume", which
-// suppresses the native 3/4-finger gestures. This return type is the whole
-// reason this bridge exists.
+// contract is int32_t: 0 lets the frame flow to the system gesture recognizer,
+// non-zero consumes it. A void-returning callback leaves whatever happened to
+// be in the return register; on macOS 27 that garbage is read as "consume",
+// which suppresses the native 3/4-finger gestures. This return type is the
+// whole reason this bridge exists.
 typedef int32_t (*ReluxMTFrameCallback)(void *device, ReluxMTTouch *touches, int numTouches, double timestamp, int frame);
 
 typedef void *(*ReluxMTDeviceCreateDefault)(void);
@@ -56,6 +59,20 @@ static ReluxMTUnregisterContactFrameCallback relux_unregister_callback = NULL;
 static ReluxMTDeviceStart relux_device_start = NULL;
 static ReluxMTDeviceStop relux_device_stop = NULL;
 static ReluxMTDeviceRelease relux_device_release = NULL;
+
+static int relux_os_major_version(void) {
+    static int major;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char version[64] = {0};
+        size_t size = sizeof(version) - 1;
+        if (sysctlbyname("kern.osproductversion", version, &size, NULL, 0) == 0) {
+            version[size] = '\0';
+            major = atoi(version);
+        }
+    });
+    return major;
+}
 
 // Fires on the MultitouchSupport device's own thread, not the main thread.
 static int32_t relux_contact_frame_callback(void *device, ReluxMTTouch *touches, int numTouches, double timestamp, int frame) {
@@ -90,6 +107,12 @@ static int32_t relux_contact_frame_callback(void *device, ReluxMTTouch *touches,
 
     handler(relux_context, flattened, count, timestamp);
 
+    // On macOS 27+ the callback return value suppresses the native gesture
+    // recognizer; Relux synthesises its own dock swipe from these gestures.
+    // Leave 1-2 finger scroll/pinch frames flowing to the system.
+    if (count >= 3 && relux_os_major_version() >= 27) {
+        return 1;
+    }
     return 0;
 }
 

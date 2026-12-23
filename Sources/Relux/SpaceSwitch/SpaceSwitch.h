@@ -4,12 +4,13 @@
 #include <stdbool.h>
 
 /// Switches the active Space on the display under the cursor by `delta` steps
-/// (+1 = next, -1 = previous) using SkyLight's native WMBridge operations.
+/// (+1 = next, -1 = previous) by posting a synthetic Dock swipe gesture
+/// (macOS 27+: augmented with the required IOHID payload on CGEvent field 4205).
 /// Returns true only if the active Space actually changed to the target.
 ///
-/// Uses the show/hide/set-current sequence that macOS 27 requires for the
-/// compositor to actually activate the target Space. Synthetic dock-swipe
-/// gestures (the pre-27 approach) are no longer honored by the Dock.
+/// On macOS 27 the synthetic swipe is only honored when a horizontal three- or
+/// four-finger "Swipe between Spaces" trackpad gesture is enabled; the
+/// preference is checked and logged about, never modified.
 bool ReluxSwitchSpace(int delta);
 
 #endif /* SpaceSwitch_h */
