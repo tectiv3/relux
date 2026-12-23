@@ -66,7 +66,13 @@ enum Toast {
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .transient]
         panel.hasShadow = true
-        panel.contentView = toast
+        // A hosting view that is the window's own content view resizes the window during layout, which
+        // can exhaust AppKit's constraint passes and abort the app. A plain container prevents that.
+        let container = NSView(frame: NSRect(origin: .zero, size: size))
+        toast.frame = container.bounds
+        toast.autoresizingMask = [.width, .height]
+        container.addSubview(toast)
+        panel.contentView = container
         panel.alphaValue = 0
         return panel
     }
